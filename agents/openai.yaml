@@ -1,0 +1,7 @@
+interface:
+  display_name: "PaddleOCR 文档识别"
+  short_description: "用 PaddleOCR-VL API 批量识别 PDF 和图片文件（Windows / macOS 通用）"
+  default_prompt: "Use $paddleocr-plus to OCR these PDFs or images and summarize the success and failure counts."
+
+policy:
+  allow_implicit_invocation: true
