@@ -14,6 +14,7 @@ import json
 import logging
 from datetime import datetime
 import mimetypes
+import os
 import re
 import shutil
 from pathlib import Path
@@ -70,11 +71,166 @@ API_PARAMS = {
 REQUEST_TIMEOUT = 300
 POLL_INTERVAL_SECONDS = 5
 MAX_POLL_SECONDS = 1800
-DEFAULT_ASYNC_MODEL = "PaddleOCR-VL-1.5"
+DEFAULT_ASYNC_MODEL = "PaddleOCR-VL-1.8"
 DEFAULT_CONCURRENCY = 2
+HIGH_CONCURRENCY_WARN_THRESHOLD = 10
+TOKEN_ENV_VAR = "PADDLEOCR_API_TOKEN"
+SUBMIT_RETRY_DELAYS = (2, 4, 8, 16, 32)
+POLL_MAX_TRANSIENT_ERRORS = 3
+MIN_VALID_CONTENT_CHARS = 1
 
 # 匹配 Markdown 里的 <img ...> 标签：图片落盘失败时降级为占位文字，--no-images 时整体剥离
 IMG_TAG_RE = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE)
+# 匹配本工具拼接多页时插入的分页标题，用于校验有效正文字符数
+PAGE_HEADER_RE = re.compile(r"(?m)^\s*(?:---|##\s*第\s*\d+\s*页)\s*$")
+QUOTA_MSG_KEYWORDS = (
+    "每日",
+    "单日",
+    "配额",
+    "页数上限",
+    "最大页数",
+    "超过上限",
+    "已达上限",
+    "daily",
+    "quota",
+    "maximum daily",
+)
+
+
+def extract_api_error(data: Optional[Dict]) -> tuple[Optional[int], str]:
+    """同时兼容异步接口 (code/msg) 与同步接口 (errorCode/errorMsg) 的错误字段。"""
+    if not isinstance(data, dict):
+        return None, ""
+    raw_code = data.get("code")
+    if raw_code is None:
+        raw_code = data.get("errorCode")
+    api_code: Optional[int] = None
+    if isinstance(raw_code, int):
+        api_code = raw_code
+    elif isinstance(raw_code, str) and raw_code.strip().lstrip("-").isdigit():
+        api_code = int(raw_code.strip())
+    msg = data.get("msg")
+    if msg is None:
+        msg = data.get("errorMsg")
+    return api_code, str(msg or "").strip()
+
+
+def classify_api_error(
+    http_status: Optional[int],
+    api_code: Optional[int],
+    api_msg: str,
+    model: str = DEFAULT_ASYNC_MODEL,
+) -> tuple[str, bool, str]:
+    """将 HTTP 状态码与业务错误码分类为 (category, retryable, readable_message)。"""
+    msg_lower = api_msg.lower()
+    is_quota_msg = any(kw in msg_lower for kw in QUOTA_MSG_KEYWORDS)
+    detail = f"HTTP={http_status}, code={api_code}, msg={api_msg or '无'}"
+
+    # 1. 配额超限：退避无效，必须先于 403/429 通用分支判断
+    if api_code == 12001 or (
+        api_code != 12002
+        and (http_status == 429 or api_code == 429)
+        and is_quota_msg
+    ):
+        return (
+            "quota_exceeded",
+            False,
+            f"每日解析配额已超限（退避重试无效），建议切换模型（如 PaddleOCR-VL-1.5 / 1.8）或次日再试/申请提额 [{detail}]",
+        )
+
+    # 2. 提交队列已满（实测异步接口返回 HTTP 400 + code 10010；同步探测可能返回 HTTP 503 + errorCode 10010）
+    if api_code == 10010 or "队列已满" in api_msg:
+        return (
+            "queue_full",
+            True,
+            f"模型 {model} 任务提交队列已满（服务端按模型分队列）；若重试仍满，请优先在 config.json 切换 model（如 PaddleOCR-VL-1.5 ↔ PaddleOCR-VL-1.8）或降低并发 [{detail}]",
+        )
+
+    # 3. 请求频率过高 / 限流
+    if api_code == 12002 or http_status == 429 or api_code == 429:
+        return (
+            "rate_limited",
+            True,
+            f"触发请求频率限制（429）；建议将 --concurrency 降至 1～2；若持续失败请排查是否触及单日配额 [{detail}]",
+        )
+
+    # 4. 服务繁忙
+    if http_status == 503 or api_code == 503:
+        return (
+            "service_busy",
+            True,
+            f"服务端当前请求过多/暂时繁忙（503），将自动退避重试 [{detail}]",
+        )
+
+    # 5. Token 鉴权失败（已在 12001 配额超限之后判断）
+    if http_status in (401, 403) or api_code in (401, 403):
+        return (
+            "auth_error",
+            False,
+            f"Token 无效或鉴权失败，请检查环境变量 {TOKEN_ENV_VAR} 或 config.json 中的 token 与 api_url 是否匹配 [{detail}]",
+        )
+
+    # 6. 文件过大 / 页数超限
+    if http_status == 413 or api_code in (413, 10003, 10006):
+        return (
+            "file_too_large",
+            False,
+            f"文件体积或页数超出接口限制（异步本地文件 ≤50MB、单文件建议/上限 ≤1000 页），请拆分或压缩后重试 [{detail}]",
+        )
+
+    # 7. 网关超时
+    if http_status == 504 or api_code == 504:
+        return (
+            "gateway_timeout",
+            False,
+            f"网关超时（504），请稍后重试或拆分大文件 [{detail}]",
+        )
+
+    # 8. 模型参数错误
+    if api_code == 10007:
+        return (
+            "invalid_model",
+            False,
+            f"模型参数错误，请检查 config.json 的 model 字段（当前: {model}） [{detail}]",
+        )
+
+    # 9. 其他请求参数或文件无效
+    if http_status == 422 or api_code in (10001, 10002, 10004, 10005, 10008, 10009):
+        return (
+            "invalid_request",
+            False,
+            f"请求参数或输入文件无效，请检查文件是否为空、格式是否受支持或参数是否正确 [{detail}]",
+        )
+
+    # 10. 服务端内部错误
+    if http_status == 500 or api_code == 500:
+        return (
+            "server_error",
+            False,
+            f"服务端内部错误（500），请稍后重试；若频繁出现请联系 PaddleOCR 官方人员 [{detail}]",
+        )
+
+    return (
+        "unknown_error",
+        False,
+        f"接口请求失败 [{detail}]",
+    )
+
+
+def count_effective_chars(markdown_text: str) -> int:
+    """去除分页标题与所有空白字符后的有效正文字符数。"""
+    stripped = PAGE_HEADER_RE.sub("", markdown_text)
+    return len("".join(stripped.split()))
+
+
+def validate_markdown_output(output_path: Path, markdown_text: str) -> tuple[bool, int, int]:
+    """校验生成的 Markdown 文件非空且包含有效正文字符。"""
+    if not output_path.exists():
+        return False, 0, 0
+    file_bytes = output_path.stat().st_size
+    effective_chars = count_effective_chars(markdown_text)
+    is_valid = file_bytes > 0 and effective_chars >= MIN_VALID_CONTENT_CHARS
+    return is_valid, file_bytes, effective_chars
 
 
 def setup_logger() -> logging.Logger:
@@ -112,13 +268,21 @@ def load_config() -> Dict[str, str]:
         config = json.load(f)
 
     api_url = config.get("api_url")
-    token = config.get("token")
+    env_token = os.environ.get(TOKEN_ENV_VAR, "").strip()
+    if env_token:
+        config["token"] = env_token
+        config["_token_source"] = f"env:{TOKEN_ENV_VAR}"
+    else:
+        config["_token_source"] = "config.json"
+
+    token = str(config.get("token", "")).strip()
     if not api_url or not token:
         raise ValueError(
-            "config.json 中缺少 api_url 或 token。\n"
-            "首次使用请先到 https://aistudio.baidu.com/paddleocr 申请免费的 API key，"
-            "把 key 发给 Agent，由 Agent 将其填入本 skill 目录下 config.json 的 \"token\" 字段。"
+            "缺少 api_url 或 token。\n"
+            f"请设置环境变量 {TOKEN_ENV_VAR}，或到 https://aistudio.baidu.com/paddleocr 申请免费的 API key，"
+            "填入本 skill 目录下 config.json 的 \"token\" 字段。"
         )
+    config["token"] = token
 
     return config
 
@@ -127,10 +291,17 @@ class PaddleOCRProcessor:
     def __init__(self, config: Dict[str, str]):
         self.api_url = config["api_url"]
         self.token = config["token"]
-        self.model = config.get("model") or DEFAULT_ASYNC_MODEL
+        self.token_source = config.get("_token_source", "config.json")
+        self.model = str(config.get("model") or DEFAULT_ASYNC_MODEL).strip() or DEFAULT_ASYNC_MODEL
+        self.retry_delays = SUBMIT_RETRY_DELAYS
         # 由 --no-images 控制：False 时不下载图片，并移除正文中的图片标签
         self.download_images = True
-        logger.info("初始化处理器，API: %s", self.api_url)
+        logger.info(
+            "初始化处理器，API: %s，模型: %s，Token来源: %s",
+            self.api_url,
+            self.model,
+            self.token_source,
+        )
 
     @staticmethod
     def is_supported_file(file_path: Path) -> bool:
@@ -145,40 +316,102 @@ class PaddleOCRProcessor:
         with file_path.open("rb") as f:
             return base64.b64encode(f.read()).decode("ascii")
 
-    def call_api(self, payload: Dict) -> Optional[Dict]:
-        body = json.dumps(payload).encode("utf-8")
-        request = Request(
-            self.api_url,
-            data=body,
-            headers={
-                "Authorization": f"token {self.token}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
+    def _request_json(
+        self,
+        url: str,
+        method: str = "GET",
+        body: Optional[bytes] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> tuple[Optional[int], Optional[Dict], Optional[str]]:
+        """发送 HTTP 请求并返回 (http_status, json_body, raw_error_text)。
 
+        与直接返回 None 不同，HTTPError 会保留状态码和解析后的 JSON 错误体，
+        便于上层区分 10010 队列满、12001 配额超限、12002 限流等业务错误。
+        """
+        request = Request(url, data=body, headers=headers or {}, method=method)
         try:
             with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                response_body = response.read().decode("utf-8")
+                status = getattr(response, "status", None)
+                if status is None and hasattr(response, "getcode"):
+                    status = response.getcode()
+                response_body = response.read().decode("utf-8", errors="replace")
         except HTTPError as e:
-            logger.error("HTTP错误: %s", e.code)
+            raw_text = ""
             try:
-                logger.error(e.read().decode("utf-8", errors="replace"))
+                raw_text = e.read().decode("utf-8", errors="replace")
             except Exception:
                 pass
-            return None
+            parsed: Optional[Dict] = None
+            if raw_text:
+                try:
+                    candidate = json.loads(raw_text)
+                    if isinstance(candidate, dict):
+                        parsed = candidate
+                except json.JSONDecodeError:
+                    parsed = None
+            return e.code, parsed, raw_text
         except URLError as e:
-            logger.error("网络请求失败: %s", e.reason)
-            return None
+            return None, None, f"网络请求失败: {e.reason}"
         except TimeoutError:
-            logger.error("请求超时")
-            return None
+            return None, None, "请求超时"
 
         try:
-            return json.loads(response_body)
+            parsed = json.loads(response_body)
         except json.JSONDecodeError:
-            logger.error("API 返回内容不是有效 JSON")
+            return status, None, "API 返回内容不是有效 JSON"
+        if not isinstance(parsed, dict):
+            return status, None, "API 返回内容不是 JSON 对象"
+        return status, parsed, None
+
+    def call_api(self, payload: Dict) -> Optional[Dict]:
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Authorization": f"token {self.token}",
+            "Content-Type": "application/json",
+        }
+        max_retries = len(self.retry_delays)
+        for attempt in range(max_retries + 1):
+            status, response, raw_err = self._request_json(
+                self.api_url,
+                method="POST",
+                body=body,
+                headers=headers,
+            )
+            if response is not None:
+                api_code, api_msg = extract_api_error(response)
+                if (status is None or 200 <= status < 300) and api_code == 0:
+                    return response
+                _, retryable, readable = classify_api_error(status, api_code, api_msg, self.model)
+                if retryable and attempt < max_retries:
+                    delay = self.retry_delays[attempt]
+                    logger.warning(
+                        "同步请求遇到可重试错误（第 %s/%s 次重试，等待 %s 秒）: %s",
+                        attempt + 1,
+                        max_retries,
+                        delay,
+                        readable,
+                    )
+                    time.sleep(delay)
+                    continue
+                logger.error("%s", readable)
+                return None
+
+            _, retryable, readable = classify_api_error(status, None, raw_err or "", self.model)
+            if retryable and attempt < max_retries:
+                delay = self.retry_delays[attempt]
+                logger.warning(
+                    "同步请求遇到可重试错误（第 %s/%s 次重试，等待 %s 秒）: %s",
+                    attempt + 1,
+                    max_retries,
+                    delay,
+                    readable,
+                )
+                time.sleep(delay)
+                continue
+            logger.error("%s", readable if status is not None else (raw_err or readable))
             return None
+
+        return None
 
     def is_async_jobs_api(self) -> bool:
         return "/api/v2/ocr/jobs" in self.api_url
@@ -215,29 +448,16 @@ class PaddleOCRProcessor:
         body: Optional[bytes] = None,
         headers: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict]:
-        request = Request(url, data=body, headers=headers or {}, method=method)
-        try:
-            with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-                response_body = response.read().decode("utf-8")
-        except HTTPError as e:
-            logger.error("HTTP错误: %s", e.code)
-            try:
-                logger.error(e.read().decode("utf-8", errors="replace"))
-            except Exception:
-                pass
-            return None
-        except URLError as e:
-            logger.error("网络请求失败: %s", e.reason)
-            return None
-        except TimeoutError:
-            logger.error("请求超时")
-            return None
-
-        try:
-            return json.loads(response_body)
-        except json.JSONDecodeError:
-            logger.error("API 返回内容不是有效 JSON")
-            return None
+        status, response, raw_err = self._request_json(url, method=method, body=body, headers=headers)
+        if response is not None and (status is None or 200 <= status < 300):
+            return response
+        if status is not None:
+            api_code, api_msg = extract_api_error(response)
+            _, _, readable = classify_api_error(status, api_code, api_msg or (raw_err or ""), self.model)
+            logger.error("%s", readable)
+        else:
+            logger.error("%s", raw_err or "请求失败")
+        return None
 
     def submit_async_job(self, file_path: Path) -> Optional[str]:
         optional_payload = {
@@ -255,22 +475,57 @@ class PaddleOCRProcessor:
             "Content-Type": f"multipart/form-data; boundary={boundary}",
         }
 
-        logger.info("提交异步解析任务，模型: %s", self.model)
-        response = self.open_json_request(self.api_url, method="POST", body=body, headers=headers)
-        if not response:
+        max_retries = len(self.retry_delays)
+        for attempt in range(max_retries + 1):
+            if attempt == 0:
+                logger.info("提交异步解析任务，模型: %s", self.model)
+            status, response, raw_err = self._request_json(
+                self.api_url,
+                method="POST",
+                body=body,
+                headers=headers,
+            )
+            if response is not None:
+                api_code, api_msg = extract_api_error(response)
+                if (status is None or 200 <= status < 300) and api_code == 0:
+                    job_id = response.get("data", {}).get("jobId")
+                    if not job_id:
+                        logger.error("提交任务成功但未返回 jobId")
+                        return None
+                    logger.info("任务已提交: %s", job_id)
+                    return job_id
+
+                _, retryable, readable = classify_api_error(status, api_code, api_msg, self.model)
+                if retryable and attempt < max_retries:
+                    delay = self.retry_delays[attempt]
+                    logger.warning(
+                        "提交任务受阻（第 %s/%s 次重试，等待 %s 秒）: %s",
+                        attempt + 1,
+                        max_retries,
+                        delay,
+                        readable,
+                    )
+                    time.sleep(delay)
+                    continue
+                logger.error("提交任务失败: %s", readable)
+                return None
+
+            _, retryable, readable = classify_api_error(status, None, raw_err or "", self.model)
+            if retryable and attempt < max_retries:
+                delay = self.retry_delays[attempt]
+                logger.warning(
+                    "提交任务受阻（第 %s/%s 次重试，等待 %s 秒）: %s",
+                    attempt + 1,
+                    max_retries,
+                    delay,
+                    readable,
+                )
+                time.sleep(delay)
+                continue
+            logger.error("提交任务失败: %s", readable if status is not None else (raw_err or readable))
             return None
 
-        if response.get("code") != 0:
-            logger.error("提交任务失败: %s", response.get("msg"))
-            return None
-
-        job_id = response.get("data", {}).get("jobId")
-        if not job_id:
-            logger.error("提交任务成功但未返回 jobId")
-            return None
-
-        logger.info("任务已提交: %s", job_id)
-        return job_id
+        return None
 
     def poll_async_job(self, job_id: str) -> Optional[Dict]:
         headers = {
@@ -278,16 +533,52 @@ class PaddleOCRProcessor:
             "Content-Type": "application/json",
         }
         deadline = time.time() + MAX_POLL_SECONDS
+        transient_errors = 0
 
         while time.time() < deadline:
-            response = self.open_json_request(f"{self.api_url.rstrip('/')}/{job_id}", headers=headers)
-            if not response:
+            status, response, raw_err = self._request_json(
+                f"{self.api_url.rstrip('/')}/{job_id}",
+                headers=headers,
+            )
+            if response is None:
+                is_transient = status in (429, 503, 504) or status is None
+                if is_transient and transient_errors < POLL_MAX_TRANSIENT_ERRORS:
+                    transient_errors += 1
+                    logger.warning(
+                        "轮询任务遇到瞬时异常（第 %s/%s 次重试，%s 秒后再查）: HTTP=%s %s",
+                        transient_errors,
+                        POLL_MAX_TRANSIENT_ERRORS,
+                        POLL_INTERVAL_SECONDS,
+                        status,
+                        raw_err or "",
+                    )
+                    time.sleep(POLL_INTERVAL_SECONDS)
+                    continue
+                if status is not None:
+                    _, _, readable = classify_api_error(status, None, raw_err or "", self.model)
+                    logger.error("查询任务失败: %s", readable)
+                else:
+                    logger.error("查询任务失败: %s", raw_err or "网络异常")
                 return None
 
-            if response.get("code") != 0:
-                logger.error("查询任务失败: %s", response.get("msg"))
+            api_code, api_msg = extract_api_error(response)
+            if (status is not None and not (200 <= status < 300)) or api_code != 0:
+                category, retryable, readable = classify_api_error(status, api_code, api_msg, self.model)
+                if (retryable or category == "gateway_timeout") and transient_errors < POLL_MAX_TRANSIENT_ERRORS:
+                    transient_errors += 1
+                    logger.warning(
+                        "轮询任务遇到瞬时错误（第 %s/%s 次重试，%s 秒后再查）: %s",
+                        transient_errors,
+                        POLL_MAX_TRANSIENT_ERRORS,
+                        POLL_INTERVAL_SECONDS,
+                        readable,
+                    )
+                    time.sleep(POLL_INTERVAL_SECONDS)
+                    continue
+                logger.error("查询任务失败: %s", readable)
                 return None
 
+            transient_errors = 0
             data = response.get("data", {})
             state = data.get("state")
             if state == "done":
@@ -367,45 +658,49 @@ class PaddleOCRProcessor:
         logger.error("任务完成但没有可用的 jsonUrl 或 markdownUrl")
         return None
 
-    def process_async_file(self, file_path: Path) -> Optional[Dict]:
+    def _process_async_file_with_status(self, file_path: Path) -> tuple[bool, Optional[Dict]]:
         job_id = self.submit_async_job(file_path)
         if not job_id:
-            return None
+            return False, None
 
         data = self.poll_async_job(job_id)
         if not data:
-            return None
+            return True, None
 
-        return self.async_data_to_result(data)
+        return True, self.async_data_to_result(data)
 
-    def process_file(self, file_path: Path) -> Optional[Dict]:
+    def process_async_file(self, file_path: Path) -> Optional[Dict]:
+        _, result = self._process_async_file_with_status(file_path)
+        return result
+
+    def _process_file_with_status(self, file_path: Path) -> tuple[bool, Optional[Dict]]:
         if not file_path.exists():
             logger.error("文件不存在: %s", file_path)
-            return None
+            return False, None
 
         if not file_path.is_file():
             logger.warning("不是文件，跳过: %s", file_path)
-            return None
+            return False, None
 
         if not self.is_supported_file(file_path):
             logger.warning("不支持的格式: %s", file_path.name)
-            return None
+            return False, None
 
         if file_path.stem.endswith("_ocr"):
             logger.info("跳过已处理的文件: %s", file_path.name)
-            return None
+            return False, None
 
         file_size_kb = file_path.stat().st_size / 1024
         logger.info("处理: %s (%.1f KB)", file_path.name, file_size_kb)
 
         if self.is_async_jobs_api():
-            return self.process_async_file(file_path)
+            return self._process_async_file_with_status(file_path)
 
         try:
             file_data = self.encode_file_to_base64(file_path)
         except Exception as e:
             logger.error("文件编码失败: %s", e)
-            return None
+            return False, None
 
         payload = {
             "file": file_data,
@@ -416,14 +711,19 @@ class PaddleOCRProcessor:
         logger.info("发送API请求...")
         result = self.call_api(payload)
         if not result:
-            return None
+            return False, None
 
-        if result.get("errorCode") != 0:
-            logger.error("API错误: %s", result.get("errorMsg"))
-            return None
+        api_code, api_msg = extract_api_error(result)
+        if api_code != 0:
+            logger.error("API错误: %s", api_msg)
+            return False, None
 
         layout_results = result.get("result", {}).get("layoutParsingResults", [])
         logger.info("成功处理 %s 页", len(layout_results))
+        return True, result
+
+    def process_file(self, file_path: Path) -> Optional[Dict]:
+        _, result = self._process_file_with_status(file_path)
         return result
 
     def save_markdown(
@@ -432,8 +732,8 @@ class PaddleOCRProcessor:
         output_path: Path,
         image_dir_name: Optional[str] = None,
         download_images: bool = True,
-    ) -> None:
-        """写出 Markdown，并把 markdown.images 中的图片落盘到同目录下的图片子目录。"""
+    ) -> tuple[bool, int, int]:
+        """写出 Markdown，把 markdown.images 中的图片落盘，并校验输出非空且包含有效正文。"""
         layout_results = result.get("result", {}).get("layoutParsingResults", [])
         all_markdown: List[str] = []
         images: Dict[str, str] = {}
@@ -470,7 +770,18 @@ class PaddleOCRProcessor:
             text = self._materialize_images(text, images, output_path.parent, dir_name)
 
         output_path.write_text(text, encoding="utf-8")
-        logger.info("已保存: %s", output_path)
+        is_valid, file_bytes, effective_chars = validate_markdown_output(output_path, text)
+        if is_valid:
+            logger.info("已保存: %s（%s 字节，有效字符 %s）", output_path, file_bytes, effective_chars)
+        else:
+            logger.error(
+                "输出无效（空文件或无有效正文）: %s（%s 字节，有效字符 %s，阈值 >= %s），已计入失败",
+                output_path,
+                file_bytes,
+                effective_chars,
+                MIN_VALID_CONTENT_CHARS,
+            )
+        return is_valid, file_bytes, effective_chars
 
     def _materialize_images(
         self,
@@ -521,19 +832,25 @@ class PaddleOCRProcessor:
         )
         return text
 
-    def process_and_save(self, file_path: Path, output_suffix: str = "_ocr") -> bool:
-        result = self.process_file(file_path)
+    def _process_one(self, file_path: Path, output_suffix: str = "_ocr") -> tuple[str, bool]:
+        submitted, result = self._process_file_with_status(file_path)
         if result is None:
-            return False
+            return "failed", submitted
 
         output_path = file_path.parent / f"{file_path.stem}{output_suffix}.md"
-        self.save_markdown(
+        is_valid, _, _ = self.save_markdown(
             result,
             output_path,
             image_dir_name=f"{file_path.stem}_imgs",
             download_images=self.download_images,
         )
-        return True
+        if is_valid:
+            return "valid", submitted
+        return "empty_output", submitted
+
+    def process_and_save(self, file_path: Path, output_suffix: str = "_ocr") -> bool:
+        status, _ = self._process_one(file_path, output_suffix=output_suffix)
+        return status == "valid"
 
     def collect_files(self, directory: Path, recursive: bool) -> List[Path]:
         iterator = directory.rglob("*") if recursive else directory.glob("*")
@@ -545,8 +862,34 @@ class PaddleOCRProcessor:
             and not is_in_output_image_dir(item, directory)
         ]
 
+    @staticmethod
+    def _record_outcome(stats: Dict[str, int], status: str, submitted: bool) -> None:
+        if submitted:
+            stats["submitted"] += 1
+        if status == "valid":
+            stats["valid_output"] += 1
+            stats["success"] += 1
+        elif status == "empty_output":
+            stats["empty_output"] += 1
+            stats["failed"] += 1
+        else:
+            stats["failed"] += 1
+
     def process_files(self, files: List[Path], concurrency: int = DEFAULT_CONCURRENCY) -> Dict[str, int]:
-        stats = {"success": 0, "failed": 0, "skipped": 0}
+        stats = {
+            "success": 0,
+            "failed": 0,
+            "skipped": 0,
+            "submitted": 0,
+            "valid_output": 0,
+            "empty_output": 0,
+        }
+        if concurrency >= HIGH_CONCURRENCY_WARN_THRESHOLD:
+            logger.warning(
+                "并发数 %s >= %s，可能触发限流或排队失败（PaddleOCR Issue #16864 实测 15 并发报错）；建议保持 1～2",
+                concurrency,
+                HIGH_CONCURRENCY_WARN_THRESHOLD,
+            )
         if not files:
             logger.info("未找到可处理的文件")
             return stats
@@ -557,30 +900,29 @@ class PaddleOCRProcessor:
         if worker_count == 1:
             for i, file_path in enumerate(files, 1):
                 logger.info("[%s/%s] 处理: %s", i, len(files), file_path)
-                if self.process_and_save(file_path):
-                    stats["success"] += 1
-                else:
-                    stats["failed"] += 1
+                status, submitted = self._process_one(file_path)
+                self._record_outcome(stats, status, submitted)
             return stats
 
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = {
-                executor.submit(self.process_and_save, file_path): file_path
+                executor.submit(self._process_one, file_path): file_path
                 for file_path in files
             }
             for i, future in enumerate(as_completed(futures), 1):
                 file_path = futures[future]
                 try:
-                    success = future.result()
+                    status, submitted = future.result()
                 except Exception as e:
                     logger.exception("处理异常: %s (%s)", file_path, e)
-                    success = False
+                    status, submitted = "failed", False
 
-                if success:
-                    stats["success"] += 1
+                self._record_outcome(stats, status, submitted)
+                if status == "valid":
                     logger.info("[%s/%s] 完成: %s", i, len(files), file_path)
+                elif status == "empty_output":
+                    logger.error("[%s/%s] 空输出/无效（已计入失败）: %s", i, len(files), file_path)
                 else:
-                    stats["failed"] += 1
                     logger.error("[%s/%s] 失败: %s", i, len(files), file_path)
 
         return stats
@@ -593,7 +935,14 @@ class PaddleOCRProcessor:
     ) -> Dict[str, int]:
         if not directory.exists() or not directory.is_dir():
             logger.error("无效的目录: %s", directory)
-            return {"success": 0, "failed": 0, "skipped": 0}
+            return {
+                "success": 0,
+                "failed": 0,
+                "skipped": 0,
+                "submitted": 0,
+                "valid_output": 0,
+                "empty_output": 0,
+            }
 
         files = self.collect_files(directory, recursive)
         return self.process_files(files, concurrency=concurrency)
@@ -631,6 +980,17 @@ def collect_targets(
     return unique_files, failed
 
 
+def log_summary(stats: Dict[str, int]) -> None:
+    logger.info(
+        "处理完成: 成功 %s 个，失败 %s 个（提交成功 %s 个，产出有效 %s 个，空输出/无效 %s 个）",
+        stats["success"],
+        stats["failed"],
+        stats.get("submitted", 0),
+        stats.get("valid_output", 0),
+        stats.get("empty_output", 0),
+    )
+
+
 def process_path(
     processor: PaddleOCRProcessor,
     target: Path,
@@ -643,7 +1003,7 @@ def process_path(
     if target.is_dir():
         stats = processor.process_directory(target, recursive=recursive, concurrency=concurrency)
         total = stats["success"] + stats["failed"]
-        logger.info("处理完成: 成功 %s 个，失败 %s 个", stats["success"], stats["failed"])
+        log_summary(stats)
         return total > 0 and stats["failed"] == 0
 
     logger.error("路径不存在: %s", target)
@@ -677,13 +1037,19 @@ def main() -> int:
     processor.download_images = not args.no_images
     recursive = not args.no_recursive
     concurrency = max(1, args.concurrency)
+    if concurrency >= HIGH_CONCURRENCY_WARN_THRESHOLD:
+        logger.warning(
+            "参数警告：--concurrency %s >= %s，可能触发限流或排队失败（建议 1～2）",
+            concurrency,
+            HIGH_CONCURRENCY_WARN_THRESHOLD,
+        )
 
     files, pre_failed = collect_targets(processor, args.paths, recursive)
     stats = processor.process_files(files, concurrency=concurrency)
     stats["failed"] += pre_failed
 
     total = stats["success"] + stats["failed"]
-    logger.info("处理完成: 成功 %s 个，失败 %s 个", stats["success"], stats["failed"])
+    log_summary(stats)
 
     return 0 if total > 0 and stats["failed"] == 0 else 1
 

@@ -47,8 +47,13 @@ SUPPORTED_EXTENSIONS = {
     ".pdf",
 }
 SUMMARY_RE = re.compile(r"处理完成: 成功 (\d+) 个，失败 (\d+) 个")
+DETAIL_SUMMARY_RE = re.compile(
+    r"处理完成: 成功 (\d+) 个，失败 (\d+) 个（提交成功 (\d+) 个，产出有效 (\d+) 个，空输出/无效 (\d+) 个）"
+)
 # 主程序每篇文档输出一行图片落盘统计，多文件时需累加
 IMAGE_SUMMARY_RE = re.compile(r"图片落盘: 成功 (\d+) 张，缺失 (\d+) 张")
+TOKEN_ENV_VAR = "PADDLEOCR_API_TOKEN"
+HIGH_CONCURRENCY_WARN_THRESHOLD = 10
 
 
 def is_eligible_file(path: Path) -> bool:
@@ -104,13 +109,17 @@ def collect_files(paths: Iterable[str], recursive: bool) -> tuple[list[Path], li
 
 
 def check_api_token() -> bool:
-    """确认 config.json 中已有非空 token；缺失时打印首次配置指引并返回 False。"""
+    """确认环境变量或 config.json 中已有非空 token；缺失时打印首次配置指引并返回 False。"""
+    if os.environ.get(TOKEN_ENV_VAR, "").strip():
+        print(f"Token 来源：环境变量 {TOKEN_ENV_VAR}")
+        return True
+
     if not CONFIG_FILE.exists() and CONFIG_EXAMPLE_FILE.exists():
         shutil.copy2(CONFIG_EXAMPLE_FILE, CONFIG_FILE)
 
     if not CONFIG_FILE.exists():
         print(f"错误：缺少配置文件 {CONFIG_FILE}")
-        print("请在 skill 根目录保留一份 config.json（含 api_url 与 token 两个字段）。")
+        print(f"请设置环境变量 {TOKEN_ENV_VAR}，或在 skill 根目录保留 config.json（含 api_url 与 token 字段）。")
         return False
 
     try:
@@ -125,13 +134,14 @@ def check_api_token() -> bool:
         print("=" * 60)
         print("1. 打开 https://aistudio.baidu.com/paddleocr 并登录百度账号；")
         print("2. 在「令牌」页 https://aistudio.baidu.com/account/accessToken 创建并复制 Token；")
-        print(f"3. 把它填入 {CONFIG_FILE}")
-        print('   —— 将 "token" 字段的值改为该 Key（保留双引号），api_url 保持不变；')
+        print(f"3. 推荐方式：设置环境变量 {TOKEN_ENV_VAR}=<你的Token>；")
+        print(f"   或将其填入 {CONFIG_FILE} 的 \"token\" 字段（保留双引号，api_url 保持不变）；")
         print("4. 在 WorkBuddy 中也可以直接把 Key 发给 Agent，由它代填。")
         print("")
-        print("该接口有免费额度；如遇限流，把 --concurrency 调成 1 重试。")
+        print("该接口有免费额度；如遇限流或队列满，可降 --concurrency 至 1 或切换 config.json 中的 model（1.5 ↔ 1.8）。")
         return False
 
+    print("Token 来源：config.json")
     return True
 
 
@@ -140,7 +150,7 @@ def run_tool(
     concurrency: int,
     recursive: bool,
     download_images: bool = True,
-) -> tuple[int, int | None, int | None, int, int]:
+) -> tuple[int, dict[str, int] | None, int, int]:
     cmd = [
         sys.executable,
         str(TOOL_SCRIPT),
@@ -174,24 +184,35 @@ def run_tool(
         bufsize=1,
     )
 
-    success = None
-    failed = None
+    summary: dict[str, int] | None = None
     images_saved = 0
     images_missing = 0
     assert process.stdout is not None
     for line in process.stdout:
         print(line, end="")
+        detail_match = DETAIL_SUMMARY_RE.search(line)
+        if detail_match:
+            summary = {
+                "success": int(detail_match.group(1)),
+                "failed": int(detail_match.group(2)),
+                "submitted": int(detail_match.group(3)),
+                "valid_output": int(detail_match.group(4)),
+                "empty_output": int(detail_match.group(5)),
+            }
+            continue
         match = SUMMARY_RE.search(line)
         if match:
-            success = int(match.group(1))
-            failed = int(match.group(2))
+            summary = {
+                "success": int(match.group(1)),
+                "failed": int(match.group(2)),
+            }
             continue
         image_match = IMAGE_SUMMARY_RE.search(line)
         if image_match:
             images_saved += int(image_match.group(1))
             images_missing += int(image_match.group(2))
 
-    return process.wait(), success, failed, images_saved, images_missing
+    return process.wait(), summary, images_saved, images_missing
 
 
 def main() -> int:
@@ -222,6 +243,11 @@ def main() -> int:
     print("=" * 60)
     print(f"识别到可处理文件：{len(files)} 个")
     print(f"并发数：{concurrency}")
+    if concurrency >= HIGH_CONCURRENCY_WARN_THRESHOLD:
+        print(
+            f"警告：并发数 {concurrency} >= {HIGH_CONCURRENCY_WARN_THRESHOLD}，"
+            "可能触发限流或排队失败（PaddleOCR Issue #16864 实测 15 并发报错）；推荐 --concurrency 1 或 2。"
+        )
     if missing:
         print(f"不存在的路径：{len(missing)} 个")
         for path in missing:
@@ -240,19 +266,24 @@ def main() -> int:
         return 1
 
     download_images = not args.no_images
-    code, success, failed, images_saved, images_missing = run_tool(
+    code, summary, images_saved, images_missing = run_tool(
         args.paths, concurrency, recursive, download_images
     )
 
     print("=" * 60)
     print("PaddleOCR 任务结束")
     print("=" * 60)
-    if success is None or failed is None:
+    if summary is None:
         print("未能从主程序日志中读取成功/失败数量。")
         print(f"主程序退出码：{code}")
+    elif "submitted" in summary:
+        print(f"提交成功：{summary['submitted']} 个")
+        print(f"产出有效：{summary['valid_output']} 个")
+        print(f"空输出/无效：{summary['empty_output']} 个（已计入失败）")
+        print(f"识别失败：{summary['failed']} 个")
     else:
-        print(f"识别成功：{success} 个")
-        print(f"识别失败：{failed} 个")
+        print(f"识别成功：{summary['success']} 个")
+        print(f"识别失败：{summary['failed']} 个")
     print("输出位置：每个源文件旁边的 *_ocr.md")
     if images_saved or images_missing:
         print(f"图片落盘：成功 {images_saved} 张，缺失 {images_missing} 张")
